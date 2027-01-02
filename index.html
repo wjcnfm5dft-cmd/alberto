@@ -232,7 +232,7 @@ const fmt=n=>String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g,".");
 const rp=n=>"Rp"+fmt(n);
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 function toast(m){const t=$("toast");t.textContent=m;t.style.display="block";clearTimeout(toast.h);toast.h=setTimeout(()=>{t.style.display="none"},2600)}
-const harga=i=>i.ha*(1-i.dis/100), akhir=i=>i.awal+i.masuk-i.keluar, find=id=>S.items.filter(i=>i.id===id)[0];
+const harga=i=>(Number(i.ha)||0)*(1-(Number(i.dis)||0)/100), akhir=i=>i.awal+i.masuk-i.keluar, find=id=>S.items.filter(i=>i.id===id)[0];
 const fail=e=>toast("Gagal menyimpan"+(e&&e.code?" ("+e.code+")":"")+". Coba lagi.");
 const norm=s=>String(s==null?"":s).toLowerCase().replace(/,/g,".").replace(/[()]/g," ").replace(/\s+/g," ").trim();
 function hit(text,q){const n=norm(text),t=norm(q).split(" ");for(let j=0;j<t.length;j++){if(t[j]&&n.indexOf(t[j])<0)return false}return true}
@@ -248,14 +248,33 @@ const byKode=c=>S.items.filter(i=>String(i.kode).trim().toLowerCase()===String(c
 const saveLocal=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
 let Q={},pend=0,lastSnap=null;
 async function setRetry(path,v){for(let a=0;a<6;a++){try{await DB.doc(path).set(v);return true}catch(e){if(e&&e.code==="resource_exhausted"&&a<5){await new Promise(r=>setTimeout(r,250*Math.pow(2,a)));continue}throw e}}}
-function applySnap(s){S.items=s.docs.map(x=>x.data());render()}
+let ITS=null;
+function applySnap(s){if(s)ITS=s;if(!ITS)return;const h=S.hrg||{};S.items=ITS.docs.map(x=>Object.assign({},x.data(),h[x.id]||{}));render()}
+/* Harga beli & diskon disimpan di koleksi harga_admin (hanya admin yang bisa membaca).
+   Dokumen items hanya berisi data yang boleh dilihat pengunjung. */
+async function writeItem(it){
+  const pub=Object.assign({},it);delete pub.ha;delete pub.dis;
+  await setRetry("items/"+it.id,JSON.parse(JSON.stringify(pub)));
+  await setRetry("harga_admin/"+it.id,{ha:Number(it.ha)||0,dis:Number(it.dis)||0});
+}
+async function migrasiHarga(){
+  try{
+    const s=await DB.collection("items").get();
+    for(const d of s.docs){
+      const x=d.data();if(!("ha" in x)&&!("dis" in x))continue;
+      await DB.doc("harga_admin/"+d.id).set({ha:Number(x.ha)||0,dis:Number(x.dis)||0});
+      const upd={};if("ha" in x)upd.ha=firebase.firestore.FieldValue.delete();if("dis" in x)upd.dis=firebase.firestore.FieldValue.delete();
+      await DB.doc("items/"+d.id).update(upd);
+    }
+  }catch(e){console.warn("Migrasi harga belum selesai:",e)}
+}
 function putItem(i){
   if(!DB){saveLocal();render();return Promise.resolve(true)}
   const id=i.id,snap=JSON.parse(JSON.stringify(i));pend++;render();
-  Q[id]=(Q[id]||Promise.resolve()).then(()=>setRetry("items/"+id,snap)).then(()=>true,e=>{fail(e);return false}).then(ok=>{pend--;if(pend===0&&lastSnap){const s=lastSnap;lastSnap=null;applySnap(s)}return ok});
+  Q[id]=(Q[id]||Promise.resolve()).then(()=>writeItem(snap)).then(()=>true,e=>{fail(e);return false}).then(ok=>{pend--;if(pend===0&&lastSnap){const s=lastSnap;lastSnap=null;applySnap(s)}return ok});
   return Q[id];
 }
-function delItem(id){if(DB){DB.doc("items/"+id).delete().catch(fail)}else{S.items=S.items.filter(x=>x.id!==id);saveLocal();render()}}
+function delItem(id){if(DB){Promise.all([DB.doc("items/"+id).delete(),DB.doc("harga_admin/"+id).delete()]).catch(fail)}else{S.items=S.items.filter(x=>x.id!==id);saveLocal();render()}}
 function addLog(e){e.id=uid();if(DB){S.log.push(e);setRetry("log/"+e.id,e).catch(fail)}else{S.log.unshift(e);saveLocal()}}
 function startLocal(){DB=null;try{const r=localStorage.getItem(KEY);if(r)S=JSON.parse(r)}catch(e){}S.pg=S.pg||[];$("st").textContent="Database tidak tersedia. Data disimpan di browser perangkat ini.";render()}
 
@@ -464,7 +483,7 @@ function rsDraw(){const c=rsCalc(),sh=fl().length;$("rsShown").textContent="Bara
   if(rsArm){el.style.color="var(--del)";el.textContent+=" Tidak bisa dibatalkan."}}
 function openReset(){rsArm=false;rsBusy=false;$("rsErr").textContent="";document.querySelector('input[name=rs][value=shown]').checked=true;rsDraw();$("ovR").classList.add("show")}
 async function bulkSet(list,prog){let i=0,done=0,bad=0;const okIds={};
-  const one=async it=>{try{await setRetry("items/"+it.id,JSON.parse(JSON.stringify(it)));return true}catch(e){return false}};
+  const one=async it=>{try{await writeItem(JSON.parse(JSON.stringify(it)));return true}catch(e){return false}};
   await Promise.all([1,2,3].map(async()=>{while(i<list.length){const it=list[i++];if(await one(it)){done++;okIds[it.id]=1}else bad++;prog(done+bad,list.length)}}));
   return {done,bad,okIds}}
 async function doReset(){
@@ -682,6 +701,8 @@ function enterAdmin(){
     PSUB.started=true;
     DB.collection("pengajuan").onSnapshot(s=>{S.pg=s.docs.map(x=>x.data());render()},()=>{});
     DB.collection("log").onSnapshot(s=>{S.log=s.docs.map(x=>x.data());render()},()=>{});
+    DB.collection("harga_admin").onSnapshot(s=>{const m={};s.docs.forEach(d=>m[d.id]=d.data());S.hrg=m;if(ITS&&pend===0)applySnap()},()=>{});
+    migrasiHarga();
   }
   tab("B");
 }
